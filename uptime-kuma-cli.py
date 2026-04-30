@@ -24,15 +24,17 @@ import json
 import os
 import argparse
 import logging
+import shutil
 import sqlite3
 import subprocess
 import time
+from types import SimpleNamespace
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
 log = logging.getLogger("kuma-cli")
-log.setLevel(logging.DEBUG)
+log.setLevel(logging.WARNING)
 _handler = logging.StreamHandler(sys.stderr)
 _handler.setFormatter(logging.Formatter("[%(asctime)s.%(msecs)03d] %(levelname)s %(message)s", datefmt="%H:%M:%S"))
 log.addHandler(_handler)
@@ -43,6 +45,44 @@ log.addHandler(_handler)
 KUMA_DB = "/var/lib/docker/volumes/uptime-kuma_uptime-kuma-data/_data/kuma.db"
 CONTAINER_NAME = "uptime-kuma"
 DEFAULT_USER_ID = 1  # Uptime Kuma's default user ID
+EDIT_FIELD_MAP = {
+    "name": "name",
+    "url": "url",
+    "active": "active",
+    "interval": "interval",
+    "type": "type",
+    "maxretries": "maxretries",
+    "ignoreTls": "ignore_tls",
+    "upsideDown": "upside_down",
+    "maxredirects": "maxredirects",
+    "retryInterval": "retry_interval",
+    "resendInterval": "resend_interval",
+    "method": "method",
+    "hostname": "hostname",
+    "port": "port",
+    "keyword": "keyword",
+    "description": "description",
+    "parent": "parent",
+}
+
+
+def apply_runtime_config(args):
+    global KUMA_DB, CONTAINER_NAME, DEFAULT_USER_ID
+
+    KUMA_DB = args.db
+    CONTAINER_NAME = args.container
+    DEFAULT_USER_ID = args.default_user
+    log.setLevel(logging.DEBUG if args.verbose else logging.WARNING)
+
+
+def backup_db():
+    if not os.path.exists(KUMA_DB):
+        raise FileNotFoundError(f"DB not found: {KUMA_DB}")
+    timestamp = time.strftime("%Y%m%d-%H%M%S")
+    backup_path = f"{KUMA_DB}.bak-{timestamp}"
+    shutil.copy2(KUMA_DB, backup_path)
+    log.debug(f"Backup created: {backup_path}")
+    return backup_path
 
 # ---------------------------------------------------------------------------
 # Docker helpers
@@ -51,7 +91,7 @@ DEFAULT_USER_ID = 1  # Uptime Kuma's default user ID
 def docker_stop():
     log.debug(f"Stopping container '{CONTAINER_NAME}'...")
     result = subprocess.run(
-        ["sudo", "/usr/bin/docker", "stop", CONTAINER_NAME],
+        ["docker", "stop", CONTAINER_NAME],
         capture_output=True, text=True
     )
     if result.returncode != 0:
@@ -65,7 +105,7 @@ def docker_stop():
 def docker_start():
     log.debug(f"Starting container '{CONTAINER_NAME}'...")
     result = subprocess.run(
-        ["sudo", "/usr/bin/docker", "start", CONTAINER_NAME],
+        ["docker", "start", CONTAINER_NAME],
         capture_output=True, text=True
     )
     if result.returncode != 0:
@@ -78,6 +118,11 @@ class ContainerPaused:
     """Context manager: stops container on enter, starts on exit (even on error)."""
     def __enter__(self):
         docker_stop()
+        try:
+            self.backup_path = backup_db()
+        except Exception:
+            docker_start()
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -383,28 +428,20 @@ def cmd_edit(args):
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
 
-    # Map friendly keys to DB columns
-    field_map = {
-        "name": "name", "url": "url", "active": "active",
-        "interval": "interval", "type": "type", "maxretries": "maxretries",
-        "ignoreTls": "ignore_tls", "upsideDown": "upside_down",
-        "maxredirects": "maxredirects", "retryInterval": "retry_interval",
-        "resendInterval": "resend_interval", "method": "method",
-        "hostname": "hostname", "port": "port", "keyword": "keyword",
-        "description": "description",
-    }
-
     updates = {}
-    for user_key, db_col in field_map.items():
-        if user_key in payload:
-            val = payload[user_key]
-            if isinstance(val, bool):
-                val = int(val)
-            updates[db_col] = val
-    # Direct DB column names also accepted
-    for k, v in payload.items():
-        if k not in field_map and k not in updates:
-            updates[k] = v
+    invalid = []
+    for user_key, val in payload.items():
+        db_col = EDIT_FIELD_MAP.get(user_key)
+        if db_col is None:
+            invalid.append(user_key)
+            continue
+        if isinstance(val, bool):
+            val = int(val)
+        updates[db_col] = val
+
+    if invalid:
+        print(f"ERROR: Unsupported edit fields: {', '.join(sorted(invalid))}", file=sys.stderr)
+        sys.exit(1)
 
     if not updates:
         print("ERROR: No valid fields to update", file=sys.stderr)
@@ -462,9 +499,10 @@ def main():
     parser = argparse.ArgumentParser(
         description="Uptime Kuma CLI — direct SQLite DB manipulation (stop→write→start)"
     )
-    sub = parser.add_subparsers(dest="cmd")
-
     # Keep legacy flat flags for backwards compatibility
+    parser.add_argument("--db", default=KUMA_DB, metavar="PATH")
+    parser.add_argument("--container", default=CONTAINER_NAME, metavar="NAME")
+    parser.add_argument("--default-user", dest="default_user", default=DEFAULT_USER_ID, type=int, metavar="ID")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--add", dest="add_json", metavar="JSON", nargs="?", const="")
@@ -477,53 +515,36 @@ def main():
     parser.add_argument("--edit", dest="edit_id", metavar="ID")
     parser.add_argument("--import", dest="import_file", metavar="FILE")
     parser.add_argument("--json", dest="json_payload", metavar="JSON")
+    parser.add_argument("--verbose", action="store_true")
 
     args = parser.parse_args()
+    apply_runtime_config(args)
 
     if args.list:
         cmd_list(args)
     elif args.export:
         cmd_export(args)
     elif args.add_json is not None:
-        class A:
-            json = args.add_json or args.json_payload
-        cmd_add(A())
+        cmd_add(SimpleNamespace(json=args.add_json or args.json_payload))
     elif args.batch_json is not None:
-        class A:
-            json = args.batch_json or args.json_payload
-        cmd_batch_add(A())
+        cmd_batch_add(SimpleNamespace(json=args.batch_json or args.json_payload))
     elif args.delete_id:
-        class A:
-            id = args.delete_id
-        cmd_delete(A())
+        cmd_delete(SimpleNamespace(id=args.delete_id))
     elif args.delete_name:
-        class A:
-            name = args.delete_name
-        cmd_delete_name(A())
+        cmd_delete_name(SimpleNamespace(name=args.delete_name))
     elif args.batch_delete_json is not None:
-        class A:
-            json = args.batch_delete_json or args.json_payload
-        cmd_batch_delete(A())
+        cmd_batch_delete(SimpleNamespace(json=args.batch_delete_json or args.json_payload))
     elif args.pause_id:
-        class A:
-            id = args.pause_id
-        cmd_pause(A())
+        cmd_pause(SimpleNamespace(id=args.pause_id))
     elif args.resume_id:
-        class A:
-            id = args.resume_id
-        cmd_resume(A())
+        cmd_resume(SimpleNamespace(id=args.resume_id))
     elif args.edit_id:
         if not args.json_payload:
             print("ERROR: --edit requires --json", file=sys.stderr)
             sys.exit(1)
-        class A:
-            id = args.edit_id
-            json = args.json_payload
-        cmd_edit(A())
+        cmd_edit(SimpleNamespace(id=args.edit_id, json=args.json_payload))
     elif args.import_file:
-        class A:
-            file = args.import_file
-        cmd_import(A())
+        cmd_import(SimpleNamespace(file=args.import_file))
     else:
         parser.print_help()
 
