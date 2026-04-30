@@ -101,7 +101,7 @@ def open_db(readonly=False):
 
 def get_all_monitors(conn):
     cur = conn.execute(
-        "SELECT id, name, url, active, type, interval FROM monitor ORDER BY name"
+        "SELECT id, name, url, active, type, interval, parent FROM monitor ORDER BY name"
     )
     return [dict(row) for row in cur.fetchall()]
 
@@ -143,7 +143,56 @@ def build_monitor_row(payload):
         "basic_auth_user": payload.get("basic_auth_user"),
         "basic_auth_pass": payload.get("basic_auth_pass"),
         "description": payload.get("description"),
+        "parent": payload.get("parent"),
     }
+
+
+# ---------------------------------------------------------------------------
+# DB operations
+# ---------------------------------------------------------------------------
+
+def insert_monitor(conn, payload):
+    """Insert one monitor payload and return its new ID."""
+    row = build_monitor_row(payload)
+    columns = [k for k, v in row.items() if v is not None]
+    placeholders = ", ".join("?" for _ in columns)
+    values = [row[k] for k in columns]
+    sql = f"INSERT INTO monitor ({', '.join(columns)}) VALUES ({placeholders})"
+    cur = conn.execute(sql, values)
+    return cur.lastrowid, row
+
+
+def delete_monitor_dependencies(conn, monitor_id):
+    """Delete rows tied to a monitor before deleting the monitor itself."""
+    conn.execute("DELETE FROM monitor_notification WHERE monitor_id = ?", (monitor_id,))
+    conn.execute("DELETE FROM monitor_tag WHERE monitor_id = ?", (monitor_id,))
+    conn.execute("DELETE FROM monitor_group WHERE monitor_id = ?", (monitor_id,))
+    conn.execute("DELETE FROM heartbeat WHERE monitor_id = ?", (monitor_id,))
+
+
+def delete_monitor(conn, monitor_id):
+    """Delete a monitor and its dependent rows. Return affected monitor rows."""
+    delete_monitor_dependencies(conn, monitor_id)
+    cur = conn.execute("DELETE FROM monitor WHERE id = ?", (monitor_id,))
+    return cur.rowcount
+
+
+def get_monitor_id_by_name(conn, name):
+    row = get_monitor_by_name(conn, name)
+    return row["id"] if row else None
+
+
+def get_monitor_by_name(conn, name):
+    cur = conn.execute("SELECT id, name, type FROM monitor WHERE name = ?", (name,))
+    return cur.fetchone()
+
+
+def update_monitor(conn, monitor_id, updates):
+    """Apply column updates to one monitor. Return affected monitor rows."""
+    set_clause = ", ".join(f"{col} = ?" for col in updates)
+    values = list(updates.values()) + [monitor_id]
+    cur = conn.execute(f"UPDATE monitor SET {set_clause} WHERE id = ?", values)
+    return cur.rowcount
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +205,14 @@ def cmd_list(args):
     monitors = get_all_monitors(conn)
     conn.close()
     out = [
-        {"id": m["id"], "name": m["name"], "url": m["url"], "active": bool(m["active"])}
+        {
+            "id": m["id"],
+            "name": m["name"],
+            "url": m["url"],
+            "active": bool(m["active"]),
+            "type": m["type"],
+            "parent": m["parent"],
+        }
         for m in monitors
     ]
     print(json.dumps(out))
@@ -185,16 +241,9 @@ def cmd_add(args):
         print("ERROR: 'name' is required", file=sys.stderr)
         sys.exit(1)
 
-    row = build_monitor_row(payload)
-    columns = [k for k, v in row.items() if v is not None]
-    placeholders = ", ".join("?" for _ in columns)
-    values = [row[k] for k in columns]
-    sql = f"INSERT INTO monitor ({', '.join(columns)}) VALUES ({placeholders})"
-
     with ContainerPaused():
         conn = open_db(readonly=False)
-        cur = conn.execute(sql, values)
-        new_id = cur.lastrowid
+        new_id, row = insert_monitor(conn, payload)
         conn.commit()
         conn.close()
 
@@ -230,13 +279,7 @@ def cmd_batch_add(args):
                 results.append({"name": m.get("name", "?"), "ok": False, "error": "missing name"})
                 continue
             try:
-                row = build_monitor_row(m)
-                columns = [k for k, v in row.items() if v is not None]
-                placeholders = ", ".join("?" for _ in columns)
-                values = [row[k] for k in columns]
-                sql = f"INSERT INTO monitor ({', '.join(columns)}) VALUES ({placeholders})"
-                cur = conn.execute(sql, values)
-                new_id = cur.lastrowid
+                new_id, row = insert_monitor(conn, m)
                 results.append({"name": m["name"], "url": m.get("url", ""), "ok": True, "monitorID": new_id})
                 added += 1
                 log.debug(f"Inserted '{m['name']}' → id={new_id}")
@@ -257,12 +300,7 @@ def cmd_delete(args):
     monitor_id = int(args.id)
     with ContainerPaused():
         conn = open_db(readonly=False)
-        # Also clean up related tables
-        conn.execute("DELETE FROM monitor_notification WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM monitor_tag WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM monitor_group WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM heartbeat WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM monitor WHERE id = ?", (monitor_id,))
+        delete_monitor(conn, monitor_id)
         conn.commit()
         conn.close()
     print(json.dumps({"ok": True, "deleted": monitor_id}))
@@ -273,18 +311,12 @@ def cmd_delete_name(args):
     name = args.name
     with ContainerPaused():
         conn = open_db(readonly=False)
-        cur = conn.execute("SELECT id FROM monitor WHERE name = ?", (name,))
-        row = cur.fetchone()
-        if not row:
+        monitor_id = get_monitor_id_by_name(conn, name)
+        if monitor_id is None:
             conn.close()
             print(json.dumps({"ok": False, "error": f"Monitor not found: {name}"}))
             sys.exit(1)
-        monitor_id = row["id"]
-        conn.execute("DELETE FROM monitor_notification WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM monitor_tag WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM monitor_group WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM heartbeat WHERE monitor_id = ?", (monitor_id,))
-        conn.execute("DELETE FROM monitor WHERE id = ?", (monitor_id,))
+        delete_monitor(conn, monitor_id)
         conn.commit()
         conn.close()
     print(json.dumps({"ok": True, "deleted": monitor_id, "name": name}))
@@ -309,11 +341,7 @@ def cmd_batch_delete(args):
         for mid in ids:
             try:
                 mid = int(mid)
-                conn.execute("DELETE FROM monitor_notification WHERE monitor_id = ?", (mid,))
-                conn.execute("DELETE FROM monitor_tag WHERE monitor_id = ?", (mid,))
-                conn.execute("DELETE FROM monitor_group WHERE monitor_id = ?", (mid,))
-                conn.execute("DELETE FROM heartbeat WHERE monitor_id = ?", (mid,))
-                conn.execute("DELETE FROM monitor WHERE id = ?", (mid,))
+                delete_monitor(conn, mid)
                 deleted.append(mid)
             except Exception as e:
                 log.error(f"Failed to delete id={mid}: {e}")
@@ -331,7 +359,7 @@ def cmd_pause(args):
     monitor_id = int(args.id)
     with ContainerPaused():
         conn = open_db(readonly=False)
-        conn.execute("UPDATE monitor SET active = 0 WHERE id = ?", (monitor_id,))
+        update_monitor(conn, monitor_id, {"active": 0})
         conn.commit()
         conn.close()
     print(json.dumps({"ok": True, "paused": monitor_id}))
@@ -341,7 +369,7 @@ def cmd_resume(args):
     monitor_id = int(args.id)
     with ContainerPaused():
         conn = open_db(readonly=False)
-        conn.execute("UPDATE monitor SET active = 1 WHERE id = ?", (monitor_id,))
+        update_monitor(conn, monitor_id, {"active": 1})
         conn.commit()
         conn.close()
     print(json.dumps({"ok": True, "resumed": monitor_id}))
@@ -382,12 +410,9 @@ def cmd_edit(args):
         print("ERROR: No valid fields to update", file=sys.stderr)
         sys.exit(1)
 
-    set_clause = ", ".join(f"{col} = ?" for col in updates)
-    values = list(updates.values()) + [monitor_id]
-
     with ContainerPaused():
         conn = open_db(readonly=False)
-        conn.execute(f"UPDATE monitor SET {set_clause} WHERE id = ?", values)
+        update_monitor(conn, monitor_id, updates)
         conn.commit()
         conn.close()
 
@@ -418,12 +443,7 @@ def cmd_import(args):
                 skipped += 1
                 continue
             try:
-                row = build_monitor_row(m)
-                columns = [k for k, v in row.items() if v is not None]
-                placeholders = ", ".join("?" for _ in columns)
-                values = [row[k] for k in columns]
-                sql = f"INSERT INTO monitor ({', '.join(columns)}) VALUES ({placeholders})"
-                conn.execute(sql, values)
+                insert_monitor(conn, m)
                 added += 1
             except Exception as e:
                 log.error(f"Failed to import '{m.get('name', '?')}': {e}")
