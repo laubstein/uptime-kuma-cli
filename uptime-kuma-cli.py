@@ -19,6 +19,7 @@ Usage:
   python3 uptime-kuma-cli.py --import file.json  # import monitors from JSON file
   python3 uptime-kuma-cli.py --import-csv servers.txt --defaults '{"maxretries": 10}'
   # TCP CSV columns: hostname,group,type,port
+  # Push CSV columns: name,group,token
 """
 
 import sys
@@ -27,8 +28,10 @@ import os
 import argparse
 import csv
 import logging
+import secrets
 import shutil
 import sqlite3
+import string
 import subprocess
 import time
 from types import SimpleNamespace
@@ -197,6 +200,7 @@ def build_monitor_row(payload):
         "basic_auth_pass": payload.get("basic_auth_pass"),
         "description": payload.get("description"),
         "parent": payload.get("parent"),
+        "push_token": payload.get("push_token"),
     }
 
 
@@ -274,6 +278,16 @@ def update_monitor(conn, monitor_id, updates):
 # CSV import helpers
 # ---------------------------------------------------------------------------
 
+def generate_push_token():
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(32))
+
+
+def validate_push_token(token, line_no):
+    if len(token) != 32 or any(ch not in string.ascii_letters + string.digits for ch in token):
+        raise ValueError(f"line {line_no}: token must be 32 characters [a-zA-Z0-9]")
+
+
 def parse_defaults(raw):
     defaults = dict(CSV_IMPORT_DEFAULTS)
     if not raw:
@@ -321,7 +335,37 @@ def build_tcp_csv_payload(row, defaults, line_no):
     return payload, group_name
 
 
-def parse_csv_import_file(path, defaults):
+def build_push_csv_payload(row, defaults, line_no):
+    values = [value.strip() for value in row]
+    if len(values) > 3:
+        raise ValueError(f"line {line_no}: expected up to 3 columns")
+
+    name = values[0] if values else ""
+    if not name:
+        raise ValueError(f"line {line_no}: name is required")
+
+    group_name = values[1] if len(values) > 1 and values[1] else None
+    token = values[2] if len(values) > 2 and values[2] else generate_push_token()
+    validate_push_token(token, line_no)
+
+    payload = {k: v for k, v in defaults.items() if k not in ("hostname", "port")}
+    payload.update({
+        "name": name,
+        "type": "push",
+        "push_token": token,
+    })
+    return payload, group_name
+
+
+def build_csv_payload(row, defaults, line_no, csv_type):
+    if csv_type == "tcp":
+        return build_tcp_csv_payload(row, defaults, line_no)
+    if csv_type == "push":
+        return build_push_csv_payload(row, defaults, line_no)
+    raise ValueError(f"Unsupported csv type: {csv_type}")
+
+
+def parse_csv_import_file(path, defaults, csv_type):
     monitors = []
     failed = []
     with open(path, newline="") as f:
@@ -330,7 +374,7 @@ def parse_csv_import_file(path, defaults):
             if not row or all(not value.strip() for value in row):
                 continue
             try:
-                payload, group_name = build_tcp_csv_payload(row, defaults, line_no)
+                payload, group_name = build_csv_payload(row, defaults, line_no, csv_type)
                 monitors.append({"payload": payload, "group": group_name, "line": line_no})
             except ValueError as e:
                 failed.append({"line": line_no, "ok": False, "error": str(e)})
@@ -377,8 +421,7 @@ def build_csv_import_plan(conn, monitors, initial_results):
                     group_created = True
                     planned_groups.add(group_name)
 
-            actions.append({"item": item, "parent": parent})
-            results.append({
+            result = {
                 "line": line_no,
                 "name": name,
                 "ok": True,
@@ -386,7 +429,11 @@ def build_csv_import_plan(conn, monitors, initial_results):
                 "group": group_name,
                 "parent": parent,
                 "createGroup": group_created,
-            })
+            }
+            if payload.get("push_token"):
+                result["pushToken"] = payload["push_token"]
+            actions.append({"item": item, "parent": parent})
+            results.append(result)
             existing_names.add(name)
         except Exception as e:
             failed += 1
@@ -653,7 +700,7 @@ def cmd_import(args):
 
 
 def cmd_import_csv(args):
-    """Import monitors from a comma-separated TCP monitor file."""
+    """Import monitors from a comma-separated TCP or push monitor file."""
     if not os.path.exists(args.file):
         print(f"ERROR: File not found: {args.file}", file=sys.stderr)
         sys.exit(1)
@@ -663,7 +710,7 @@ def cmd_import_csv(args):
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(1)
 
-    monitors, results = parse_csv_import_file(args.file, defaults)
+    monitors, results = parse_csv_import_file(args.file, defaults, args.csv_type)
     conn = open_db(readonly=True)
     actions, plan_results, skipped, failed, planned_groups = build_csv_import_plan(conn, monitors, results)
     conn.close()
@@ -707,14 +754,17 @@ def cmd_import_csv(args):
 
                     monitor_id, _ = insert_monitor(conn, payload)
                     added += 1
-                    results.append({
+                    result = {
                         "line": line_no,
                         "name": name,
                         "ok": True,
                         "monitorID": monitor_id,
                         "group": group_name,
                         "parent": parent,
-                    })
+                    }
+                    if payload.get("push_token"):
+                        result["pushToken"] = payload["push_token"]
+                    results.append(result)
                 except Exception as e:
                     failed += 1
                     results.append({
@@ -764,6 +814,7 @@ def main():
     parser.add_argument("--edit", dest="edit_id", metavar="ID")
     parser.add_argument("--import", dest="import_file", metavar="FILE")
     parser.add_argument("--import-csv", dest="import_csv_file", metavar="FILE")
+    parser.add_argument("--csv-type", choices=("tcp", "push"), default="tcp")
     parser.add_argument("--defaults", dest="defaults_json", metavar="JSON")
     parser.add_argument("--json", dest="json_payload", metavar="JSON")
     parser.add_argument("--dry-run", action="store_true")
@@ -802,6 +853,7 @@ def main():
             file=args.import_csv_file,
             defaults=args.defaults_json,
             dry_run=args.dry_run,
+            csv_type=args.csv_type,
         ))
     else:
         parser.print_help()
