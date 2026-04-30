@@ -17,7 +17,7 @@ Usage:
   python3 uptime-kuma-cli.py --edit <monitorID> --json '{"name": "New Name"}'
   python3 uptime-kuma-cli.py --export            # dump all monitors as JSON
   python3 uptime-kuma-cli.py --import file.json  # import monitors from JSON file
-  python3 uptime-kuma-cli.py --import-csv servers.txt --defaults '{"maxretries": 10}'
+  python3 uptime-kuma-cli.py --import-csv servers.txt --csv-type tcp --defaults '{"maxretries": 10}'
   # TCP CSV columns: hostname,group,type,port
   # Push CSV columns: name,group,token
 """
@@ -94,6 +94,7 @@ def backup_db():
     shutil.copy2(KUMA_DB, backup_path)
     log.debug(f"Backup created: {backup_path}")
     return backup_path
+
 
 # ---------------------------------------------------------------------------
 # Docker helpers
@@ -421,6 +422,11 @@ def build_csv_import_plan(conn, monitors, initial_results):
                     group_created = True
                     planned_groups.add(group_name)
 
+            actions.append({
+                "item": item,
+                "parent": parent,
+                "createGroup": group_created,
+            })
             result = {
                 "line": line_no,
                 "name": name,
@@ -432,7 +438,6 @@ def build_csv_import_plan(conn, monitors, initial_results):
             }
             if payload.get("push_token"):
                 result["pushToken"] = payload["push_token"]
-            actions.append({"item": item, "parent": parent})
             results.append(result)
             existing_names.add(name)
         except Exception as e:
@@ -798,6 +803,7 @@ def main():
     parser = argparse.ArgumentParser(
         description="Uptime Kuma CLI — direct SQLite DB manipulation (stop→write→start)"
     )
+
     # Keep legacy flat flags for backwards compatibility
     parser.add_argument("--db", default=KUMA_DB, metavar="PATH")
     parser.add_argument("--container", default=CONTAINER_NAME, metavar="NAME")
