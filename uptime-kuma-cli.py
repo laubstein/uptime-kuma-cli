@@ -17,12 +17,15 @@ Usage:
   python3 uptime-kuma-cli.py --edit <monitorID> --json '{"name": "New Name"}'
   python3 uptime-kuma-cli.py --export            # dump all monitors as JSON
   python3 uptime-kuma-cli.py --import file.json  # import monitors from JSON file
+  python3 uptime-kuma-cli.py --import-csv servers.txt --defaults '{"maxretries": 10}'
+  # TCP CSV columns: hostname,group,type,port
 """
 
 import sys
 import json
 import os
 import argparse
+import csv
 import logging
 import shutil
 import sqlite3
@@ -45,6 +48,11 @@ log.addHandler(_handler)
 KUMA_DB = "/var/lib/docker/volumes/uptime-kuma_uptime-kuma-data/_data/kuma.db"
 CONTAINER_NAME = "uptime-kuma"
 DEFAULT_USER_ID = 1  # Uptime Kuma's default user ID
+CSV_IMPORT_DEFAULTS = {
+    "type": "tcp",
+    "port": 22,
+    "maxretries": 10,
+}
 EDIT_FIELD_MAP = {
     "name": "name",
     "url": "url",
@@ -232,12 +240,165 @@ def get_monitor_by_name(conn, name):
     return cur.fetchone()
 
 
+def get_existing_monitor_names(conn):
+    return {r["name"] for r in conn.execute("SELECT name FROM monitor").fetchall()}
+
+
+def ensure_group_monitor(conn, name):
+    """Return a group monitor ID, creating the group when missing."""
+    row = get_monitor_by_name(conn, name)
+    if row:
+        if row["type"] != "group":
+            raise ValueError(f"Existing monitor is not a group: {name}")
+        return row["id"], False
+
+    group_id, _ = insert_monitor(conn, {
+        "name": name,
+        "type": "group",
+        "active": True,
+        "url": "",
+        "maxretries": 0,
+    })
+    return group_id, True
+
+
 def update_monitor(conn, monitor_id, updates):
     """Apply column updates to one monitor. Return affected monitor rows."""
     set_clause = ", ".join(f"{col} = ?" for col in updates)
     values = list(updates.values()) + [monitor_id]
     cur = conn.execute(f"UPDATE monitor SET {set_clause} WHERE id = ?", values)
     return cur.rowcount
+
+
+# ---------------------------------------------------------------------------
+# CSV import helpers
+# ---------------------------------------------------------------------------
+
+def parse_defaults(raw):
+    defaults = dict(CSV_IMPORT_DEFAULTS)
+    if not raw:
+        return defaults
+    try:
+        supplied = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid defaults JSON: {e}") from e
+    if not isinstance(supplied, dict):
+        raise ValueError("Invalid defaults JSON: expected object")
+    supplied.pop("name", None)
+    supplied.pop("hostname", None)
+    supplied.pop("parent", None)
+    defaults.update(supplied)
+    return defaults
+
+
+def parse_int(value, field, line_no):
+    try:
+        return int(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"line {line_no}: invalid {field}: {value}") from e
+
+
+def build_tcp_csv_payload(row, defaults, line_no):
+    values = [value.strip() for value in row]
+    if len(values) > 4:
+        raise ValueError(f"line {line_no}: expected up to 4 columns")
+
+    hostname = values[0] if values else ""
+    if not hostname:
+        raise ValueError(f"line {line_no}: hostname is required")
+
+    group_name = values[1] if len(values) > 1 and values[1] else None
+    monitor_type = values[2] if len(values) > 2 and values[2] else defaults.get("type", "tcp")
+    port = values[3] if len(values) > 3 and values[3] else defaults.get("port", 22)
+
+    payload = dict(defaults)
+    payload.update({
+        "name": hostname,
+        "hostname": hostname,
+        "type": monitor_type,
+        "port": parse_int(port, "port", line_no),
+    })
+    return payload, group_name
+
+
+def parse_csv_import_file(path, defaults):
+    monitors = []
+    failed = []
+    with open(path, newline="") as f:
+        reader = csv.reader(f)
+        for line_no, row in enumerate(reader, start=1):
+            if not row or all(not value.strip() for value in row):
+                continue
+            try:
+                payload, group_name = build_tcp_csv_payload(row, defaults, line_no)
+                monitors.append({"payload": payload, "group": group_name, "line": line_no})
+            except ValueError as e:
+                failed.append({"line": line_no, "ok": False, "error": str(e)})
+    return monitors, failed
+
+
+def build_csv_import_plan(conn, monitors, initial_results):
+    existing_names = get_existing_monitor_names(conn)
+    results = list(initial_results)
+    actions = []
+    skipped = 0
+    failed = len(results)
+    planned_groups = set()
+
+    for item in monitors:
+        payload = item["payload"]
+        group_name = item["group"]
+        line_no = item["line"]
+        name = payload["name"]
+
+        if name in existing_names:
+            skipped += 1
+            results.append({
+                "line": line_no,
+                "name": name,
+                "ok": True,
+                "skipped": True,
+                "reason": "already exists",
+            })
+            continue
+
+        try:
+            parent = None
+            group_created = False
+            if group_name:
+                row = get_monitor_by_name(conn, group_name)
+                if row:
+                    if row["type"] != "group":
+                        raise ValueError(f"Existing monitor is not a group: {group_name}")
+                    parent = row["id"]
+                elif group_name in planned_groups:
+                    parent = None
+                else:
+                    group_created = True
+                    planned_groups.add(group_name)
+
+            actions.append({"item": item, "parent": parent})
+            results.append({
+                "line": line_no,
+                "name": name,
+                "ok": True,
+                "planned": True,
+                "group": group_name,
+                "parent": parent,
+                "createGroup": group_created,
+            })
+            existing_names.add(name)
+        except Exception as e:
+            failed += 1
+            results.append({
+                "line": line_no,
+                "name": name,
+                "ok": False,
+                "group": group_name,
+                "error": str(e),
+            })
+
+    return actions, results, skipped, failed, len(planned_groups)
 
 
 # ---------------------------------------------------------------------------
@@ -491,6 +652,94 @@ def cmd_import(args):
     print(json.dumps({"ok": failed == 0, "added": added, "skipped": skipped, "failed": failed}))
 
 
+def cmd_import_csv(args):
+    """Import monitors from a comma-separated TCP monitor file."""
+    if not os.path.exists(args.file):
+        print(f"ERROR: File not found: {args.file}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        defaults = parse_defaults(args.defaults)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    monitors, results = parse_csv_import_file(args.file, defaults)
+    conn = open_db(readonly=True)
+    actions, plan_results, skipped, failed, planned_groups = build_csv_import_plan(conn, monitors, results)
+    conn.close()
+
+    if args.dry_run:
+        out = {
+            "ok": failed == 0,
+            "dryRun": True,
+            "planned": len(actions),
+            "skipped": skipped,
+            "failed": failed,
+            "groupsPlanned": planned_groups,
+            "results": plan_results,
+        }
+        print(json.dumps(out))
+        if failed:
+            sys.exit(1)
+        return
+
+    added = 0
+    groups_created = 0
+    results = [r for r in plan_results if not r.get("planned")]
+
+    if actions:
+        with ContainerPaused():
+            conn = open_db(readonly=False)
+            for action in actions:
+                item = action["item"]
+                payload = item["payload"]
+                group_name = item["group"]
+                line_no = item["line"]
+                name = payload["name"]
+
+                try:
+                    parent = action["parent"]
+                    if group_name:
+                        parent, created = ensure_group_monitor(conn, group_name)
+                        if created:
+                            groups_created += 1
+                        payload["parent"] = parent
+
+                    monitor_id, _ = insert_monitor(conn, payload)
+                    added += 1
+                    results.append({
+                        "line": line_no,
+                        "name": name,
+                        "ok": True,
+                        "monitorID": monitor_id,
+                        "group": group_name,
+                        "parent": parent,
+                    })
+                except Exception as e:
+                    failed += 1
+                    results.append({
+                        "line": line_no,
+                        "name": name,
+                        "ok": False,
+                        "group": group_name,
+                        "error": str(e),
+                    })
+            conn.commit()
+            conn.close()
+
+    out = {
+        "ok": failed == 0,
+        "added": added,
+        "skipped": skipped,
+        "failed": failed,
+        "groupsCreated": groups_created,
+        "results": results,
+    }
+    print(json.dumps(out))
+    if failed:
+        sys.exit(1)
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -514,7 +763,10 @@ def main():
     parser.add_argument("--resume", dest="resume_id", metavar="ID")
     parser.add_argument("--edit", dest="edit_id", metavar="ID")
     parser.add_argument("--import", dest="import_file", metavar="FILE")
+    parser.add_argument("--import-csv", dest="import_csv_file", metavar="FILE")
+    parser.add_argument("--defaults", dest="defaults_json", metavar="JSON")
     parser.add_argument("--json", dest="json_payload", metavar="JSON")
+    parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--verbose", action="store_true")
 
     args = parser.parse_args()
@@ -545,6 +797,12 @@ def main():
         cmd_edit(SimpleNamespace(id=args.edit_id, json=args.json_payload))
     elif args.import_file:
         cmd_import(SimpleNamespace(file=args.import_file))
+    elif args.import_csv_file:
+        cmd_import_csv(SimpleNamespace(
+            file=args.import_csv_file,
+            defaults=args.defaults_json,
+            dry_run=args.dry_run,
+        ))
     else:
         parser.print_help()
 
