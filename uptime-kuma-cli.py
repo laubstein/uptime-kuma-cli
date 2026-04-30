@@ -51,6 +51,7 @@ log.addHandler(_handler)
 KUMA_DB = "/var/lib/docker/volumes/uptime-kuma_uptime-kuma-data/_data/kuma.db"
 CONTAINER_NAME = "uptime-kuma"
 DEFAULT_USER_ID = 1  # Uptime Kuma's default user ID
+DOCKER_CMD = ["sudo", "/usr/bin/docker"]
 CSV_IMPORT_DEFAULTS = {
     "type": "tcp",
     "port": 22,
@@ -78,11 +79,12 @@ EDIT_FIELD_MAP = {
 
 
 def apply_runtime_config(args):
-    global KUMA_DB, CONTAINER_NAME, DEFAULT_USER_ID
+    global KUMA_DB, CONTAINER_NAME, DEFAULT_USER_ID, DOCKER_CMD
 
     KUMA_DB = args.db
     CONTAINER_NAME = args.container
     DEFAULT_USER_ID = args.default_user
+    DOCKER_CMD = ["docker"] if args.docker_user else ["sudo", "/usr/bin/docker"]
     log.setLevel(logging.DEBUG if args.verbose else logging.WARNING)
 
 
@@ -103,7 +105,7 @@ def backup_db():
 def docker_stop():
     log.debug(f"Stopping container '{CONTAINER_NAME}'...")
     result = subprocess.run(
-        ["docker", "stop", CONTAINER_NAME],
+        [*DOCKER_CMD, "stop", CONTAINER_NAME],
         capture_output=True, text=True
     )
     if result.returncode != 0:
@@ -117,7 +119,7 @@ def docker_stop():
 def docker_start():
     log.debug(f"Starting container '{CONTAINER_NAME}'...")
     result = subprocess.run(
-        ["docker", "start", CONTAINER_NAME],
+        [*DOCKER_CMD, "start", CONTAINER_NAME],
         capture_output=True, text=True
     )
     if result.returncode != 0:
@@ -808,6 +810,7 @@ def main():
     parser.add_argument("--db", default=KUMA_DB, metavar="PATH")
     parser.add_argument("--container", default=CONTAINER_NAME, metavar="NAME")
     parser.add_argument("--default-user", dest="default_user", default=DEFAULT_USER_ID, type=int, metavar="ID")
+    parser.add_argument("--docker-user", action="store_true")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--add", dest="add_json", metavar="JSON", nargs="?", const="")

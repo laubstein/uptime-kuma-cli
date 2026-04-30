@@ -3,6 +3,10 @@
 CLI for managing Uptime Kuma monitors by writing directly to the SQLite
 database.
 
+> **Uptime Kuma project:** this CLI manages data for
+> [Uptime Kuma](https://github.com/louislam/uptime-kuma), the self-hosted
+> monitoring tool by Louis Lam and contributors.
+
 Write commands stop the Docker container, update the database, then start the
 container again. Read commands open the database in read-only mode and do not
 restart the container.
@@ -45,6 +49,8 @@ Parameters:
 - `--db PATH`: path to `kuma.db`.
 - `--container NAME`: Docker container name.
 - `--default-user ID`: default user used when creating monitors.
+- `--docker-user`: run Docker as the current user. By default, write commands
+  use `sudo /usr/bin/docker`.
 - `--verbose`: enable debug logs.
 
 ## CSV Import
