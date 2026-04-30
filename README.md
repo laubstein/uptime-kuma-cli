@@ -76,6 +76,9 @@ server2.local,LINUX
 server3.local
 ```
 
+TCP monitor names are generated as `hostname (TYPE/PORT)`, for example
+`server1.local (TCP/22)`.
+
 Defaults:
 
 - `type`: `tcp`
@@ -106,6 +109,9 @@ server1.local,PUSH,f4loBKoV6QqWyB1mt5jX8iOv439IiWQ8
 server2.local,PUSH
 server3.local
 ```
+
+Push monitor names are generated as `name (PUSH)`, for example
+`server1.local (PUSH)`.
 
 When `token` is omitted, the CLI generates a random 32-character `[a-zA-Z0-9]`
 token and returns it in the JSON output. Provided tokens must also be 32

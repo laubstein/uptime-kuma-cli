@@ -327,13 +327,15 @@ def build_tcp_csv_payload(row, defaults, line_no):
     group_name = values[1] if len(values) > 1 and values[1] else None
     monitor_type = values[2] if len(values) > 2 and values[2] else defaults.get("type", "tcp")
     port = values[3] if len(values) > 3 and values[3] else defaults.get("port", 22)
+    port = parse_int(port, "port", line_no)
+    monitor_name = f"{hostname} ({monitor_type.upper()}/{port})"
 
     payload = dict(defaults)
     payload.update({
-        "name": hostname,
+        "name": monitor_name,
         "hostname": hostname,
         "type": monitor_type,
-        "port": parse_int(port, "port", line_no),
+        "port": port,
     })
     return payload, group_name
 
@@ -343,17 +345,18 @@ def build_push_csv_payload(row, defaults, line_no):
     if len(values) > 3:
         raise ValueError(f"line {line_no}: expected up to 3 columns")
 
-    name = values[0] if values else ""
-    if not name:
+    base_name = values[0] if values else ""
+    if not base_name:
         raise ValueError(f"line {line_no}: name is required")
 
     group_name = values[1] if len(values) > 1 and values[1] else None
     token = values[2] if len(values) > 2 and values[2] else generate_push_token()
     validate_push_token(token, line_no)
+    monitor_name = f"{base_name} (PUSH)"
 
     payload = {k: v for k, v in defaults.items() if k not in ("hostname", "port")}
     payload.update({
-        "name": name,
+        "name": monitor_name,
         "type": "push",
         "push_token": token,
     })
